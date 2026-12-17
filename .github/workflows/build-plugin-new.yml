@@ -27,13 +27,13 @@ on:
         type: string
 
       almalinux_version:
-        description: AlmaLinux major version used to build the RPM (8, 9 or 10)
+        description: AlmaLinux major versions to build RPMs for (8, 9 and/or 10) - whitespace-separated, e.g. "9 10"; empty to build only for fedora_versions
         required: false
         default: "9"
         type: string
 
       fedora_versions:
-        description: Fedora versions to also build RPMs for when package_formats includes rpm (e.g. "43 44 45") - whitespace-separated; empty for none
+        description: Fedora versions to build RPMs for (e.g. "43 44 45") - whitespace-separated; empty for none
         required: false
         default: ""
         type: string
@@ -72,15 +72,14 @@ jobs:
       matrix: ${{ steps.matrix.outputs.matrix }}
       ubuntu_formats: ${{ steps.matrix.outputs.ubuntu_formats }}
       rpm: ${{ steps.matrix.outputs.rpm }}
-      fedora_matrix: ${{ steps.matrix.outputs.fedora_matrix }}
-      fedora: ${{ steps.matrix.outputs.fedora }}
+      rpm_matrix: ${{ steps.matrix.outputs.rpm_matrix }}
     steps:
       - id: matrix
         name: Validate MariaDB versions and package formats
         env:
           VERSIONS: ${{ inputs.mariadb_versions }}
           PACKAGE_FORMATS: ${{ inputs.package_formats }}
-          ALMALINUX_VERSION: ${{ inputs.almalinux_version }}
+          ALMALINUX_VERSIONS: ${{ inputs.almalinux_version }}
           FEDORA_VERSIONS: ${{ inputs.fedora_versions }}
         run: |
           python3 - <<'PYTHON'
@@ -102,27 +101,37 @@ jobs:
           formats = os.environ['PACKAGE_FORMATS'].split()
           if not formats or any(f not in ('deb', 'rpm', 'tgz') for f in formats):
               raise SystemExit('package_formats must list deb, rpm and/or tgz')
-          if 'rpm' in formats and os.environ['ALMALINUX_VERSION'] not in ('8', '9', '10'):
-              raise SystemExit('almalinux_version must be 8, 9 or 10')
-          fedora_versions = []
-          for fedora in os.environ['FEDORA_VERSIONS'].split():
-              if not re.fullmatch(r'[1-9][0-9]', fedora):
-                  raise SystemExit('fedora_versions must list Fedora release numbers such as 43 44 45')
-              if fedora not in fedora_versions:
-                  fedora_versions.append(fedora)
-          if fedora_versions and 'rpm' not in formats:
+          def release_list(name, pattern, message):
+              values = []
+              for value in os.environ[name].split():
+                  if not re.fullmatch(pattern, value):
+                      raise SystemExit(message)
+                  if value not in values:
+                      values.append(value)
+              return values
+          el_versions = release_list('ALMALINUX_VERSIONS', r'8|9|10',
+                                     'almalinux_version must list 8, 9 and/or 10')
+          fedora_versions = release_list('FEDORA_VERSIONS', r'[1-9][0-9]',
+                                         'fedora_versions must list Fedora release numbers such as 43 44 45')
+          rpm_matrix = []
+          if 'rpm' in formats:
+              if not el_versions and not fedora_versions:
+                  raise SystemExit('rpm needs almalinux_version and/or fedora_versions')
+              targets = ([{'dist': 'el' + v, 'image': 'almalinux:' + v, 'repo_os': 'rhel', 'os_version': v}
+                          for v in el_versions]
+                         + [{'dist': 'fc' + v, 'image': 'fedora:' + v, 'repo_os': 'fedora', 'os_version': v}
+                            for v in fedora_versions])
+              rpm_matrix = [dict(row, **target) for row in matrix for target in targets]
+              if len(rpm_matrix) > 256:
+                  raise SystemExit('mariadb_versions x (almalinux_version + fedora_versions) must not exceed 256 rpm builds')
+          elif fedora_versions:
               raise SystemExit('fedora_versions needs rpm in package_formats')
-          fedora_matrix = [dict(row, fedora_version=fedora)
-                           for row in matrix for fedora in fedora_versions]
-          if len(fedora_matrix) > 256:
-              raise SystemExit('mariadb_versions x fedora_versions must not exceed 256 builds')
           ubuntu_formats = [f for f in ('deb', 'tgz') if f in formats]
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('matrix=' + json.dumps({'include': matrix}) + '\n')
               output.write('ubuntu_formats=' + ' '.join(ubuntu_formats) + '\n')
-              output.write('rpm=' + str('rpm' in formats).lower() + '\n')
-              output.write('fedora_matrix=' + json.dumps({'include': fedora_matrix}) + '\n')
-              output.write('fedora=' + str(bool(fedora_matrix)).lower() + '\n')
+              output.write('rpm=' + str(bool(rpm_matrix)).lower() + '\n')
+              output.write('rpm_matrix=' + json.dumps({'include': rpm_matrix}) + '\n')
           PYTHON
 
   build:
@@ -331,108 +340,27 @@ jobs:
           retention-days: ${{ inputs.artifact_retention_days }}
 
   rpm:
-    name: rpm (el${{ inputs.almalinux_version }}) - MariaDB ${{ matrix.mariadb_version }}
+    name: rpm (${{ matrix.dist }}) - MariaDB ${{ matrix.mariadb_version }}
     needs: versions
     if: ${{ needs.versions.outputs.rpm == 'true' }}
     runs-on: ubuntu-24.04
     container:
-      image: almalinux:${{ inputs.almalinux_version }}
+      image: ${{ matrix.image }}
     defaults:
       run:
         shell: bash
     strategy:
       fail-fast: false
-      matrix: ${{ fromJSON(needs.versions.outputs.matrix) }}
+      matrix: ${{ fromJSON(needs.versions.outputs.rpm_matrix) }}
     env:
       MARIADB_VERSION: ${{ matrix.mariadb_version }}
-      EL_VERSION: ${{ inputs.almalinux_version }}
+      # rhel or fedora, as named in MariaDB's repositories
+      REPO_OS: ${{ matrix.repo_os }}
+      OS_VERSION: ${{ matrix.os_version }}
+      # RPM dist tag: el9, fc43...
+      DIST: ${{ matrix.dist }}
     steps:
-      - name: Install the SDK
-        run: |
-          set -euo pipefail
-          if [[ "$MARIADB_VERSION" =~ ^[0-9]+$ ]]; then
-            curl --fail --location \
-              "https://ci.mariadb.org/$MARIADB_VERSION/amd64-rhel-$EL_VERSION-rpm-autobake/MariaDB.repo" \
-              > /etc/yum.repos.d/MariaDB.repo
-          else
-            # Same mirror/archive selection as the deb/tgz job.
-            if [[ "$MARIADB_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
-              base="https://mirror.mariadb.org/yum/$MARIADB_VERSION/rhel/$EL_VERSION/x86_64"
-            else
-              base="https://mirror.mariadb.org/mariadb-$MARIADB_VERSION/yum/rhel/$EL_VERSION/x86_64"
-              curl --fail --silent --location --retry 3 --output /dev/null "$base/repodata/repomd.xml" ||
-                base="https://archive.mariadb.org/mariadb-$MARIADB_VERSION/yum/rhel/$EL_VERSION/x86_64"
-            fi
-            echo "MariaDB repository: $base"
-            cat > /etc/yum.repos.d/MariaDB.repo <<EOF
-          [MariaDB]
-          name=MariaDB $MARIADB_VERSION
-          baseurl=$base
-          gpgcheck=0
-          EOF
-          fi
-          # Let the MariaDB repository override AppStream's mariadb module.
-          echo 'module_hotfixes=1' >> /etc/yum.repos.d/MariaDB.repo
-          dnf install -y epel-release
-          dnf install -y MariaDB-devel cmake gcc gcc-c++ make rpm-build git file
-
-      - name: Install optional plugin dependencies
-        env:
-          EXTRA_PACKAGES: ${{ inputs.extra_packages_rpm }}
-        run: |
-          set -euo pipefail
-          if [[ -n "$EXTRA_PACKAGES" ]]; then
-            read -r -a packages <<< "$EXTRA_PACKAGES"
-            dnf install -y -- "${packages[@]}"
-          fi
-
-      - name: Check out plugin repository at triggering commit
-        uses: actions/checkout@v5
-        with:
-          path: plugin-source
-          submodules: recursive
-
-      - name: Build RPM package
-        run: |
-          set -euo pipefail
-          cmake -S plugin-source -B build-rpm -DRPM=1
-          cmake --build build-rpm --target package --parallel ${{ inputs.parallel }} 
-          mkdir -p dist
-          mapfile -t packages < <(find build-rpm -maxdepth 1 -type f -name '*.rpm')
-          (( ${#packages[@]} )) || { echo '::error::No rpm package produced'; exit 1; }
-          cp -- "${packages[@]}" dist/
-          cd dist
-          for package in *.rpm; do
-            sha256sum -- "$package" > "$package.sha256"
-            rpm -qpil --requires -- "$package"
-          done
-
-      - name: Upload package
-        uses: actions/upload-artifact@v7
-        with:
-          name: mariadb-plugin-${{ matrix.mariadb_version }}-el${{ inputs.almalinux_version }}
-          path: dist/*
-          if-no-files-found: error
-          retention-days: ${{ inputs.artifact_retention_days }}
-
-  fedora:
-    name: rpm (fc${{ matrix.fedora_version }}) - MariaDB ${{ matrix.mariadb_version }}
-    needs: versions
-    if: ${{ needs.versions.outputs.fedora == 'true' }}
-    runs-on: ubuntu-24.04
-    container:
-      image: fedora:${{ matrix.fedora_version }}
-    defaults:
-      run:
-        shell: bash
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.versions.outputs.fedora_matrix) }}
-    env:
-      MARIADB_VERSION: ${{ matrix.mariadb_version }}
-      FEDORA_VERSION: ${{ matrix.fedora_version }}
-    steps:
-      # MariaDB publishes Fedora packages only for some series/Fedora pairs
+      # MariaDB publishes packages only for some series/distribution pairs
       # (e.g. none of 10.6, 10.11, 11.4 for Fedora 43+).  A pair without a
       # repository is skipped with a warning instead of failing the build.
       - id: repo
@@ -440,7 +368,7 @@ jobs:
         run: |
           set -euo pipefail
           skip() {
-            echo "::warning title=No Fedora $FEDORA_VERSION packages for MariaDB $MARIADB_VERSION::$1; skipping this build"
+            echo "::warning title=No $DIST packages for MariaDB $MARIADB_VERSION::$1; skipping this build"
             echo 'available=false' >> "$GITHUB_OUTPUT"
             exit 0
           }
@@ -456,18 +384,19 @@ jobs:
             esac
           }
           if [[ "$MARIADB_VERSION" =~ ^[0-9]+$ ]]; then
-            url="https://ci.mariadb.org/$MARIADB_VERSION/amd64-fedora-$FEDORA_VERSION-rpm-autobake/MariaDB.repo"
+            platform="amd64-$REPO_OS-$OS_VERSION-rpm-autobake"
+            url="https://ci.mariadb.org/$MARIADB_VERSION/$platform/MariaDB.repo"
             exists "$url" ||
-              skip "ci.mariadb.org build $MARIADB_VERSION has no amd64-fedora-$FEDORA_VERSION-rpm-autobake repository"
+              skip "ci.mariadb.org build $MARIADB_VERSION has no $platform repository"
             curl --fail --silent --show-error --location --retry 3 "$url" > /etc/yum.repos.d/MariaDB.repo
           else
             # Same mirror/archive selection as the deb/tgz job.
             if [[ "$MARIADB_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
-              candidates=("https://mirror.mariadb.org/yum/$MARIADB_VERSION/fedora/$FEDORA_VERSION/x86_64")
+              candidates=("https://mirror.mariadb.org/yum/$MARIADB_VERSION/$REPO_OS/$OS_VERSION/x86_64")
             else
               candidates=(
-                "https://mirror.mariadb.org/mariadb-$MARIADB_VERSION/yum/fedora/$FEDORA_VERSION/x86_64"
-                "https://archive.mariadb.org/mariadb-$MARIADB_VERSION/yum/fedora/$FEDORA_VERSION/x86_64"
+                "https://mirror.mariadb.org/mariadb-$MARIADB_VERSION/yum/$REPO_OS/$OS_VERSION/x86_64"
+                "https://archive.mariadb.org/mariadb-$MARIADB_VERSION/yum/$REPO_OS/$OS_VERSION/x86_64"
               )
             fi
             base=
@@ -486,12 +415,19 @@ jobs:
           gpgcheck=0
           EOF
           fi
+          if [[ "$REPO_OS" == rhel ]]; then
+            # Let the MariaDB repository override AppStream's mariadb module.
+            echo 'module_hotfixes=1' >> /etc/yum.repos.d/MariaDB.repo
+          fi
           echo 'available=true' >> "$GITHUB_OUTPUT"
 
       - name: Install the SDK
         if: ${{ steps.repo.outputs.available == 'true' }}
         run: |
           set -euo pipefail
+          if [[ "$REPO_OS" == rhel ]]; then
+            dnf install -y epel-release
+          fi
           dnf install -y MariaDB-devel cmake gcc gcc-c++ make rpm-build git file
 
       - name: Install optional plugin dependencies
@@ -502,7 +438,12 @@ jobs:
           set -euo pipefail
           if [[ -n "$EXTRA_PACKAGES" ]]; then
             read -r -a packages <<< "$EXTRA_PACKAGES"
-            dnf install -y -- "${packages[@]}"
+            # Some dnf5 releases (Fedora 43) reject "--" after install, so
+            # refuse names that dnf could read as options instead.
+            for package in "${packages[@]}"; do
+              [[ "$package" != -* ]] || { echo "::error::Invalid package name in extra_packages_rpm: $package"; exit 1; }
+            done
+            dnf install -y "${packages[@]}"
           fi
 
       - name: Check out plugin repository at triggering commit
@@ -522,13 +463,14 @@ jobs:
           mapfile -t packages < <(find build-rpm -maxdepth 1 -type f -name '*.rpm')
           (( ${#packages[@]} )) || { echo '::error::No rpm package produced'; exit 1; }
           # Release assets from every job land in one directory: give RPMs
-          # whose name has no .fcNN dist tag one, so they cannot overwrite the
-          # el or other Fedora RPMs (name-version-release.arch.rpm becomes
-          # name-version-release.fcNN.arch.rpm).
+          # whose name has no dist tag (.el9, .fc43...) one, so they cannot
+          # overwrite those of another distribution
+          # (name-version-release.arch.rpm becomes
+          # name-version-release.DIST.arch.rpm).
           for package in "${packages[@]}"; do
             name=$(basename -- "$package")
-            if [[ "$name" != *".fc$FEDORA_VERSION."* ]]; then
-              name=$(sed -E "s/\.([^.]+)\.rpm\$/.fc$FEDORA_VERSION.\1.rpm/" <<< "$name")
+            if [[ "$name" != *".$DIST."* ]]; then
+              name=$(sed -E "s/\.([^.]+)\.rpm\$/.$DIST.\1.rpm/" <<< "$name")
             fi
             cp -- "$package" "dist/$name"
           done
@@ -542,27 +484,24 @@ jobs:
         if: ${{ steps.repo.outputs.available == 'true' }}
         uses: actions/upload-artifact@v7
         with:
-          name: mariadb-plugin-${{ matrix.mariadb_version }}-fc${{ matrix.fedora_version }}
+          name: mariadb-plugin-${{ matrix.mariadb_version }}-${{ matrix.dist }}
           path: dist/*
           if-no-files-found: error
           retention-days: ${{ inputs.artifact_retention_days }}
 
   release:
     name: Publish GitHub Release
-    # deb/tgz, rpm and Fedora jobs are each optional (package_formats,
-    # fedora_versions); publish when at least one produced packages and none
-    # failed, or, with allow_partial_release, with whatever packages were
-    # produced.
+    # deb/tgz and rpm jobs are each optional (package_formats); publish when
+    # at least one produced packages and none failed, or, with
+    # allow_partial_release, with whatever packages were produced.
     if: >-
       ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
           && (inputs.allow_partial_release
-              || ((needs.build.result == 'success' || needs.rpm.result == 'success'
-                   || needs.fedora.result == 'success')
+              || ((needs.build.result == 'success' || needs.rpm.result == 'success')
                   && !contains(needs.*.result, 'failure'))) }}
     needs:
       - build
       - rpm
-      - fedora
     runs-on: ubuntu-24.04
     permissions:
       contents: write

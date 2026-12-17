@@ -138,7 +138,7 @@ jobs:
         77521
         13.0.2
       package_formats: tgz rpm
-      almalinux_version: "10"
+      almalinux_version: "9 10"
       fedora_versions: 43 44 45
       allow_partial_release: true
 ```
@@ -149,13 +149,16 @@ mirror.mariadb.org: a series (`11.4`) uses its latest release, and an exact
 release uses the mirror when it is the series' latest, otherwise
 archive.mariadb.org.
 
-`fedora_versions` (needs `rpm` in `package_formats`) also builds an RPM for
-each listed Fedora release, for every MariaDB version. MariaDB publishes Fedora
-packages only for some series: for example 10.6, 10.11 and 11.4 have none for
-Fedora 43 and later, and 11.8 has none for Fedora 45. A MariaDB/Fedora pair
-without a repository is skipped with a warning instead of failing. Fedora RPM
-names get a `.fcNN` tag when the plugin's CPack does not add one, so they do
-not overwrite each other or the AlmaLinux RPM in the release.
+With `rpm` in `package_formats`, an RPM is built for every MariaDB version on
+each AlmaLinux release in `almalinux_version` (`8`, `9` and/or `10`, default
+`9`) and each Fedora release in `fedora_versions` (none by default). Leave
+`almalinux_version` empty to build RPMs for Fedora only. MariaDB publishes
+packages only for some series/distribution pairs: for example 10.6, 10.11 and
+11.4 have none for Fedora 43 and later, and 11.8 has none for Fedora 45. A
+pair without a repository is skipped with a warning instead of failing. RPM
+names get the distribution's dist tag (`.el9`, `.fc43`…) when the plugin's
+CPack does not add one, so packages of different distributions do not
+overwrite each other in the release.
 
 Other inputs: `test_suites` (mtr suites to run), `extra_packages_deb`,
 `extra_packages_rpm`, `parallel`, and `artifact_retention_days`.
