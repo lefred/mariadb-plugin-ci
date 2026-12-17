@@ -124,7 +124,7 @@ versions use `sdk_image:version`. The image's recorded release must match the ma
 
 For out-of-tree builds packaged by the plugin's own CMake/CPack (deb, rpm, tgz),
 call `build-plugin-new.yml` instead. It installs `libmariadb-dev` (Ubuntu 24.04)
-or `MariaDB-devel` (AlmaLinux) from MariaDB repositories, runs
+or `MariaDB-devel` (AlmaLinux, Fedora) from MariaDB repositories, runs
 `cmake --build … --target package`, and needs no prepared SDK image. See
 [examples/foundry.yml](examples/foundry.yml):
 
@@ -139,6 +139,7 @@ jobs:
         13.0.2
       package_formats: tgz rpm
       almalinux_version: "10"
+      fedora_versions: 43 44 45
       allow_partial_release: true
 ```
 
@@ -147,6 +148,14 @@ published releases (`11.4`, `11.8.2`). Releases are installed from
 mirror.mariadb.org: a series (`11.4`) uses its latest release, and an exact
 release uses the mirror when it is the series' latest, otherwise
 archive.mariadb.org.
+
+`fedora_versions` (needs `rpm` in `package_formats`) also builds an RPM for
+each listed Fedora release, for every MariaDB version. MariaDB publishes Fedora
+packages only for some series: for example 10.6, 10.11 and 11.4 have none for
+Fedora 43 and later, and 11.8 has none for Fedora 45. A MariaDB/Fedora pair
+without a repository is skipped with a warning instead of failing. Fedora RPM
+names get a `.fcNN` tag when the plugin's CPack does not add one, so they do
+not overwrite each other or the AlmaLinux RPM in the release.
 
 Other inputs: `test_suites` (mtr suites to run), `extra_packages_deb`,
 `extra_packages_rpm`, `parallel`, and `artifact_retention_days`.
