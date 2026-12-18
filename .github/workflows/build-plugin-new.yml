@@ -21,7 +21,7 @@ on:
         type: string
 
       package_formats:
-        description: Package formats to produce (deb, rpm, tgz) - whitespace-separated
+        description: Package formats to produce (deb, rpm, tgz) - whitespace-separated; the tgz is built on AlmaLinux 8 (glibc 2.28, GCC 8 libstdc++) so one binary loads on every newer distribution
         required: false
         default: deb rpm tgz
         type: string
@@ -131,11 +131,17 @@ jobs:
                           for v in el_versions]
                          + [{'dist': 'fc' + v, 'image': 'fedora:' + v, 'repo_os': 'fedora', 'os_version': v}
                             for v in fedora_versions])
-              rpm_matrix = [dict(row, **target) for row in matrix for target in targets]
-              if len(rpm_matrix) > 256:
-                  raise SystemExit('mariadb_versions x (almalinux_version + fedora_versions) must not exceed 256 rpm builds')
+              rpm_matrix = [dict(row, format='rpm', **target) for row in matrix for target in targets]
           elif fedora_versions:
               raise SystemExit('fedora_versions needs rpm in package_formats')
+          if 'tgz' in formats:
+              # A binary needs a glibc and libstdc++ at least as new as those
+              # it was built against: build the tarball on the oldest
+              # supported distribution so it loads on all newer ones.
+              rpm_matrix += [dict(row, format='tgz', dist='el8', image='almalinux:8',
+                                  repo_os='rhel', os_version='8') for row in matrix]
+          if len(rpm_matrix) > 256:
+              raise SystemExit('mariadb_versions x (almalinux_version + fedora_versions + tgz) must not exceed 256 builds')
           # codename: (repository OS, ci.mariadb.org builder, deb name marker)
           deb_targets = {
               'jammy': ('ubuntu', 'ubuntu-2204', 'ubu2204'),
@@ -167,8 +173,7 @@ jobs:
                   raise SystemExit('mariadb_versions x deb_distributions must not exceed 256 deb builds')
           elif any(d != 'noble' for d in deb_dists):
               raise SystemExit('deb_distributions needs deb in package_formats')
-          ubuntu_formats = [f for f in ('deb', 'tgz') if f in formats
-                            and (f == 'tgz' or 'noble' in deb_dists)]
+          ubuntu_formats = ['deb'] if 'deb' in formats and 'noble' in deb_dists else []
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('matrix=' + json.dumps({'include': matrix}) + '\n')
               output.write('ubuntu_formats=' + ' '.join(ubuntu_formats) + '\n')
@@ -182,7 +187,7 @@ jobs:
           PYTHON
 
   build:
-    name: deb/tgz - MariaDB ${{ matrix.mariadb_version }}
+    name: deb (noble) - MariaDB ${{ matrix.mariadb_version }}
     needs: versions
     if: ${{ needs.versions.outputs.ubuntu_formats != '' }}
     runs-on: ubuntu-24.04
@@ -347,10 +352,6 @@ jobs:
           for format in "${formats[@]}"; do
             case "$format" in
               deb) options=(-DDEB=1); pattern='*.deb' ;;
-              # Setting INSTALL_SYSCONFDIR skips the SDK's STANDALONE fallback,
-              # which also sets INSTALL_SYSCONF2DIR to etc/my.cnf.d: a tarball
-              # then has no my.cnf.d file loading the plugin at startup.
-              tgz) options=(-DINSTALL_SYSCONFDIR=etc); pattern='*.tar.gz' ;;
               *) echo "::error::Unknown package format: $format"; exit 1 ;;
             esac
             echo "::group::Build $format package"
@@ -558,8 +559,9 @@ jobs:
           if-no-files-found: error
           retention-days: ${{ inputs.artifact_retention_days }}
 
+  # RPMs, and the tgz (built on AlmaLinux 8, see the versions job)
   rpm:
-    name: rpm (${{ matrix.dist }}) - MariaDB ${{ matrix.mariadb_version }}
+    name: ${{ matrix.format }} (${{ matrix.dist }}) - MariaDB ${{ matrix.mariadb_version }}
     needs: versions
     if: ${{ needs.versions.outputs.rpm == 'true' }}
     runs-on: ubuntu-24.04
@@ -578,6 +580,8 @@ jobs:
       OS_VERSION: ${{ matrix.os_version }}
       # RPM dist tag: el9, fc43...
       DIST: ${{ matrix.dist }}
+      # rpm or tgz
+      FORMAT: ${{ matrix.format }}
     steps:
       # MariaDB publishes packages only for some series/distribution pairs
       # (e.g. none of 10.6, 10.11, 11.4 for Fedora 43+).  A pair without a
@@ -609,7 +613,7 @@ jobs:
               skip "ci.mariadb.org build $MARIADB_VERSION has no $platform repository"
             curl --fail --silent --show-error --location --retry 3 "$url" > /etc/yum.repos.d/MariaDB.repo
           else
-            # Same mirror/archive selection as the deb/tgz job.
+            # Same mirror/archive selection as the deb job.
             if [[ "$MARIADB_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
               candidates=("https://mirror.mariadb.org/yum/$MARIADB_VERSION/$REPO_OS/$OS_VERSION/x86_64")
             else
@@ -647,7 +651,13 @@ jobs:
           if [[ "$REPO_OS" == rhel ]]; then
             dnf install -y epel-release
           fi
-          dnf install -y MariaDB-devel cmake gcc gcc-c++ make rpm-build git file
+          dnf install -y MariaDB-devel cmake gcc gcc-c++ make rpm-build git file binutils
+          if [[ "$FORMAT" == tgz ]]; then
+            # A newer GCC whose binaries still only need the system (GCC 8)
+            # libstdc++: newer runtime parts are linked in statically from
+            # libstdc++_nonshared.a.
+            dnf install -y gcc-toolset-13-gcc gcc-toolset-13-gcc-c++
+          fi
 
       - name: Install optional plugin dependencies
         if: ${{ steps.repo.outputs.available == 'true' }}
@@ -673,7 +683,7 @@ jobs:
           submodules: recursive
 
       - name: Build RPM package
-        if: ${{ steps.repo.outputs.available == 'true' }}
+        if: ${{ steps.repo.outputs.available == 'true' && matrix.format == 'rpm' }}
         run: |
           set -euo pipefail
           cmake -S plugin-source -B build-rpm -DRPM=1
@@ -699,18 +709,57 @@ jobs:
             rpm -qpil --requires -- "$package"
           done
 
+      - name: Build tgz package
+        if: ${{ steps.repo.outputs.available == 'true' && matrix.format == 'tgz' }}
+        run: |
+          set -euo pipefail
+          source /opt/rh/gcc-toolset-13/enable
+          # Setting INSTALL_SYSCONFDIR skips the SDK's STANDALONE fallback,
+          # which also sets INSTALL_SYSCONF2DIR to etc/my.cnf.d: a tarball
+          # then has no my.cnf.d file loading the plugin at startup.
+          cmake -S plugin-source -B build-tgz -DINSTALL_SYSCONFDIR=etc
+          cmake --build build-tgz --target package --parallel ${{ inputs.parallel }}
+          # Fail if a library needs a newer glibc or libstdc++ than
+          # AlmaLinux 8's: it would not load on older distributions.
+          status=0
+          while IFS= read -r -d '' library; do
+            versions=$(objdump -T "$library" | grep -oE '\((GLIBC|GLIBCXX|CXXABI)_[0-9.]+\)' | tr -d '()' | sort -uV)
+            echo "$library needs:" $versions
+            for v in $versions; do
+              case "$v" in
+                GLIBC_*) max=GLIBC_2.28 ;;
+                GLIBCXX_*) max=GLIBCXX_3.4.25 ;;
+                CXXABI_*) max=CXXABI_1.3.11 ;;
+              esac
+              if [[ $(printf '%s\n%s\n' "$v" "$max" | sort -V | tail -n1) != "$max" ]]; then
+                echo "::error::$library needs $v, newer than AlmaLinux 8's $max"
+                status=1
+              fi
+            done
+          done < <(find build-tgz -name '*.so' -print0)
+          (( status == 0 )) || exit 1
+          mkdir -p dist
+          mapfile -t packages < <(find build-tgz -maxdepth 1 -type f -name '*.tar.gz')
+          (( ${#packages[@]} )) || { echo '::error::No tgz package produced'; exit 1; }
+          cp -- "${packages[@]}" dist/
+          cd dist
+          for package in *.tar.gz; do
+            sha256sum -- "$package" > "$package.sha256"
+            tar -tzvf "$package"
+          done
+
       - name: Upload package
         if: ${{ steps.repo.outputs.available == 'true' }}
         uses: actions/upload-artifact@v7
         with:
-          name: mariadb-plugin-${{ matrix.mariadb_version }}-${{ matrix.dist }}
+          name: mariadb-plugin-${{ matrix.mariadb_version }}-${{ matrix.dist }}${{ matrix.format == 'tgz' && '-tgz' || '' }}
           path: dist/*
           if-no-files-found: error
           retention-days: ${{ inputs.artifact_retention_days }}
 
   release:
     name: Publish GitHub Release
-    # deb/tgz, deb and rpm jobs are each optional; publish when
+    # build (noble deb), deb and rpm (rpm and tgz) jobs are each optional; publish when
     # at least one produced packages and none failed, or, with
     # allow_partial_release, with whatever packages were produced.
     if: >-
