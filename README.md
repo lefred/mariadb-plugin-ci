@@ -167,7 +167,9 @@ each release in `deb_distributions`: Ubuntu `jammy`, `noble`, `resolute`,
 builds on the runner, with the tarball and the mtr tests (`test_suites` needs
 `noble`); the others build in `ubuntu:<codename>`/`debian:<codename>`
 containers. As for RPMs, a pair MariaDB does not publish (for example 10.6 on
-noble, 11.4 on trixie) is skipped with a warning. Deb names get MariaDB's
+noble, 11.4 on trixie) is skipped with a warning. So is `sid` for now: the
+MariaDB plugin SDK names debs after a numbered release (`deb13`, `ubu2604`)
+and refuses to package for sid, which has none. Deb names get MariaDB's
 distribution marker (`ubu2204`, `deb13`, `debsid`…) when the plugin's CPack
 does not add one; the noble deb gets `ubu2404` only when other releases are
 built too.

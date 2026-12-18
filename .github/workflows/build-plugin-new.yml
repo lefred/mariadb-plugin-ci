@@ -487,8 +487,11 @@ jobs:
         run: |
           set -euo pipefail
           apt-get -o Acquire::Retries=3 update
+          # my_global.h includes <crypt.h>, but libmariadb-dev does not depend
+          # on libcrypt-dev, and from Ubuntu 26.10 the compiler no longer
+          # pulls it in.
           apt-get -o Acquire::Retries=3 install -y -- \
-            libmariadb-dev gcc g++ make cmake git dpkg-dev file lsb-release
+            libmariadb-dev libcrypt-dev gcc g++ make cmake git dpkg-dev file lsb-release
 
       - name: Install optional plugin dependencies
         if: ${{ steps.repo.outputs.available == 'true' }}
@@ -508,11 +511,23 @@ jobs:
           path: plugin-source
           submodules: recursive
 
-      - name: Build deb package
+      - id: build
+        name: Build deb package
         if: ${{ steps.repo.outputs.available == 'true' }}
         run: |
           set -euo pipefail
-          cmake -S plugin-source -B build-deb -DDEB=1
+          # The MariaDB plugin SDK names debs after `lsb_release` and accepts
+          # only a numbered release (deb13, ubu2604): it refuses to package
+          # for Debian sid, which has none.  Skip with a warning when the SDK
+          # says so; any other configure error fails the build.
+          if ! cmake -S plugin-source -B build-deb -DDEB=1 2>&1 | tee cmake.log; then
+            if grep -q 'Cannot get debian version' cmake.log; then
+              echo "::warning title=MariaDB plugin SDK cannot package for $CODENAME::$(lsb_release -sir | tr '\n' ' ')has no numbered release, which the SDK requires to name debs; skipping this build"
+              echo 'built=false' >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+            exit 1
+          fi
           cmake --build build-deb --target package --parallel ${{ inputs.parallel }}
           mkdir -p dist
           mapfile -t packages < <(find build-deb -maxdepth 1 -type f -name '*.deb')
@@ -532,9 +547,10 @@ jobs:
             sha256sum -- "$package" > "$package.sha256"
             dpkg-deb --info -- "$package"
           done
+          echo 'built=true' >> "$GITHUB_OUTPUT"
 
       - name: Upload package
-        if: ${{ steps.repo.outputs.available == 'true' }}
+        if: ${{ steps.build.outputs.built == 'true' }}
         uses: actions/upload-artifact@v7
         with:
           name: mariadb-plugin-${{ matrix.mariadb_version }}-${{ matrix.codename }}
