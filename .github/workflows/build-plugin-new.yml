@@ -26,6 +26,12 @@ on:
         default: deb rpm tgz
         type: string
 
+      deb_distributions:
+        description: Ubuntu and Debian releases to build debs for (jammy, noble, resolute, stonking, bookworm, trixie, sid) - whitespace-separated; noble builds on the runner, the others in containers
+        required: false
+        default: noble
+        type: string
+
       almalinux_version:
         description: AlmaLinux major versions to build RPMs for (8, 9 and/or 10) - whitespace-separated, e.g. "9 10"; empty to build only for fedora_versions
         required: false
@@ -73,6 +79,9 @@ jobs:
       ubuntu_formats: ${{ steps.matrix.outputs.ubuntu_formats }}
       rpm: ${{ steps.matrix.outputs.rpm }}
       rpm_matrix: ${{ steps.matrix.outputs.rpm_matrix }}
+      deb: ${{ steps.matrix.outputs.deb }}
+      deb_matrix: ${{ steps.matrix.outputs.deb_matrix }}
+      noble_marker: ${{ steps.matrix.outputs.noble_marker }}
     steps:
       - id: matrix
         name: Validate MariaDB versions and package formats
@@ -81,6 +90,7 @@ jobs:
           PACKAGE_FORMATS: ${{ inputs.package_formats }}
           ALMALINUX_VERSIONS: ${{ inputs.almalinux_version }}
           FEDORA_VERSIONS: ${{ inputs.fedora_versions }}
+          DEB_DISTRIBUTIONS: ${{ inputs.deb_distributions }}
         run: |
           python3 - <<'PYTHON'
           import json, os, re
@@ -126,12 +136,49 @@ jobs:
                   raise SystemExit('mariadb_versions x (almalinux_version + fedora_versions) must not exceed 256 rpm builds')
           elif fedora_versions:
               raise SystemExit('fedora_versions needs rpm in package_formats')
-          ubuntu_formats = [f for f in ('deb', 'tgz') if f in formats]
+          # codename: (repository OS, ci.mariadb.org builder, deb name marker)
+          deb_targets = {
+              'jammy': ('ubuntu', 'ubuntu-2204', 'ubu2204'),
+              'noble': ('ubuntu', 'ubuntu-2404', 'ubu2404'),
+              'resolute': ('ubuntu', 'ubuntu-2604', 'ubu2604'),
+              'stonking': ('ubuntu', 'ubuntu-2610', 'ubu2610'),
+              'bookworm': ('debian', 'debian-12', 'deb12'),
+              'trixie': ('debian', 'debian-13', 'deb13'),
+              'sid': ('debian', 'debian-sid', 'debsid'),
+          }
+          deb_dists = []
+          for codename in os.environ['DEB_DISTRIBUTIONS'].split():
+              if codename not in deb_targets:
+                  raise SystemExit('deb_distributions must list ' + ', '.join(deb_targets))
+              if codename not in deb_dists:
+                  deb_dists.append(codename)
+          deb_matrix = []
+          if 'deb' in formats:
+              if not deb_dists:
+                  raise SystemExit('deb needs deb_distributions')
+              for row in matrix:
+                  for codename in deb_dists:
+                      if codename == 'noble':
+                          continue  # built on the runner by the build job
+                      repo_os, platform, marker = deb_targets[codename]
+                      deb_matrix.append(dict(row, codename=codename, image=repo_os + ':' + codename,
+                                             repo_os=repo_os, platform=platform, marker=marker))
+              if len(deb_matrix) > 256:
+                  raise SystemExit('mariadb_versions x deb_distributions must not exceed 256 deb builds')
+          elif any(d != 'noble' for d in deb_dists):
+              raise SystemExit('deb_distributions needs deb in package_formats')
+          ubuntu_formats = [f for f in ('deb', 'tgz') if f in formats
+                            and (f == 'tgz' or 'noble' in deb_dists)]
           with open(os.environ['GITHUB_OUTPUT'], 'a') as output:
               output.write('matrix=' + json.dumps({'include': matrix}) + '\n')
               output.write('ubuntu_formats=' + ' '.join(ubuntu_formats) + '\n')
               output.write('rpm=' + str(bool(rpm_matrix)).lower() + '\n')
               output.write('rpm_matrix=' + json.dumps({'include': rpm_matrix}) + '\n')
+              output.write('deb=' + str(bool(deb_matrix)).lower() + '\n')
+              output.write('deb_matrix=' + json.dumps({'include': deb_matrix}) + '\n')
+              # Tag the noble deb only when debs of other releases share the
+              # release, so single-release callers keep their file names.
+              output.write('noble_marker=' + ('ubu2404' if len(deb_dists) > 1 else '') + '\n')
           PYTHON
 
   build:
@@ -292,6 +339,7 @@ jobs:
       - name: Build plugin packages
         env:
           PACKAGE_FORMATS: ${{ needs.versions.outputs.ubuntu_formats }}
+          MARKER: ${{ needs.versions.outputs.noble_marker }}
         run: |
           set -euo pipefail
           read -ra formats <<< "$PACKAGE_FORMATS"
@@ -311,7 +359,14 @@ jobs:
             echo "::endgroup::"
             mapfile -t packages < <(find "build-$format" -maxdepth 1 -type f -name "$pattern")
             (( ${#packages[@]} )) || { echo "::error::No $format package produced"; exit 1; }
-            cp -- "${packages[@]}" dist/
+            for package in "${packages[@]}"; do
+              name=$(basename -- "$package")
+              # Same distribution marker as the deb job gives other releases.
+              if [[ "$format" == deb && -n "$MARKER" && "$name" != *"$MARKER"* ]]; then
+                name=$(sed -E "s/_([^_]+)\.deb\$/+${MARKER}_\1.deb/" <<< "$name")
+              fi
+              cp -- "$package" "dist/$name"
+            done
           done
           cd dist
           for package in *; do
@@ -325,7 +380,7 @@ jobs:
           TEST_SUITES: ${{ inputs.test_suites }}
         run: |
           set -euo pipefail
-          compgen -G 'dist/*.deb' >/dev/null || { echo '::error::MTR needs the deb package format'; exit 1; }
+          compgen -G 'dist/*.deb' >/dev/null || { echo '::error::MTR needs the deb package format and noble in deb_distributions'; exit 1; }
           ci-apt install -y ./dist/*.deb
           ci-apt install -y mariadb-test mariadb-test-data
           cd /usr/share/mariadb/mariadb-test
@@ -335,6 +390,154 @@ jobs:
         uses: actions/upload-artifact@v7
         with:
           name: mariadb-plugin-${{ matrix.mariadb_version }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: ${{ inputs.artifact_retention_days }}
+
+  deb:
+    name: deb (${{ matrix.codename }}) - MariaDB ${{ matrix.mariadb_version }}
+    needs: versions
+    if: ${{ needs.versions.outputs.deb == 'true' }}
+    runs-on: ubuntu-24.04
+    container:
+      image: ${{ matrix.image }}
+    defaults:
+      run:
+        shell: bash
+    strategy:
+      fail-fast: false
+      matrix: ${{ fromJSON(needs.versions.outputs.deb_matrix) }}
+    env:
+      MARIADB_VERSION: ${{ matrix.mariadb_version }}
+      # ubuntu or debian, as named in MariaDB's repositories
+      REPO_OS: ${{ matrix.repo_os }}
+      CODENAME: ${{ matrix.codename }}
+      # ci.mariadb.org builder: ubuntu-2204, debian-12, debian-sid...
+      PLATFORM: ${{ matrix.platform }}
+      # Distribution marker MariaDB puts in its own deb names: ubu2204, deb12...
+      MARKER: ${{ matrix.marker }}
+      DEBIAN_FRONTEND: noninteractive
+    steps:
+      - name: Install repository tools
+        run: |
+          set -euo pipefail
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y curl ca-certificates
+
+      # MariaDB publishes packages only for some series/distribution pairs
+      # (e.g. none of 10.6 for noble, of 11.4 for trixie).  A pair without a
+      # repository is skipped with a warning instead of failing the build.
+      - id: repo
+        name: Configure the MariaDB repository
+        run: |
+          set -euo pipefail
+          skip() {
+            echo "::warning title=No $CODENAME packages for MariaDB $MARIADB_VERSION::$1; skipping this build"
+            echo 'available=false' >> "$GITHUB_OUTPUT"
+            exit 0
+          }
+          # 0 when $1 exists, 1 when the server answers 404, fails the step
+          # on any other answer (a network error must not look like a skip)
+          exists() {
+            local code
+            code=$(curl --silent --location --retry 3 --output /dev/null --write-out '%{http_code}' "$1" || true)
+            case "$code" in
+              200) return 0 ;;
+              404) return 1 ;;
+              *) echo "::error::Unexpected HTTP status '$code' for $1"; exit 1 ;;
+            esac
+          }
+          if [[ "$MARIADB_VERSION" =~ ^[0-9]+$ ]]; then
+            url="https://ci.mariadb.org/$MARIADB_VERSION/amd64-$PLATFORM-deb-autobake/mariadb.sources"
+            exists "$url" ||
+              skip "ci.mariadb.org build $MARIADB_VERSION has no amd64-$PLATFORM-deb-autobake repository"
+            curl --fail --silent --show-error --location --retry 3 "$url" > /etc/apt/sources.list.d/mariadb.sources
+          else
+            # Same mirror/archive selection as the noble job.
+            if [[ "$MARIADB_VERSION" =~ ^[0-9]+\.[0-9]+$ ]]; then
+              candidates=("https://mirror.mariadb.org/repo/$MARIADB_VERSION/$REPO_OS")
+            else
+              candidates=(
+                "https://mirror.mariadb.org/mariadb-$MARIADB_VERSION/repo/$REPO_OS"
+                "https://archive.mariadb.org/mariadb-$MARIADB_VERSION/repo/$REPO_OS"
+              )
+            fi
+            base=
+            for candidate in "${candidates[@]}"; do
+              if exists "$candidate/dists/$CODENAME/Release"; then
+                base=$candidate
+                break
+              fi
+            done
+            [[ -n "$base" ]] || skip "No $CODENAME repository at ${candidates[*]}"
+            echo "MariaDB repository: $base"
+            cat > /etc/apt/sources.list.d/mariadb.sources <<EOF
+          X-Repolib-Name: MariaDB
+          Types: deb
+          URIs: $base
+          Suites: $CODENAME
+          Components: main
+          Trusted: yes
+          EOF
+          fi
+          echo 'available=true' >> "$GITHUB_OUTPUT"
+
+      - name: Install the SDK
+        if: ${{ steps.repo.outputs.available == 'true' }}
+        run: |
+          set -euo pipefail
+          apt-get -o Acquire::Retries=3 update
+          apt-get -o Acquire::Retries=3 install -y -- \
+            libmariadb-dev gcc g++ make cmake git dpkg-dev file lsb-release
+
+      - name: Install optional plugin dependencies
+        if: ${{ steps.repo.outputs.available == 'true' }}
+        env:
+          EXTRA_PACKAGES: ${{ inputs.extra_packages_deb }}
+        run: |
+          set -euo pipefail
+          if [[ -n "$EXTRA_PACKAGES" ]]; then
+            read -r -a packages <<< "$EXTRA_PACKAGES"
+            apt-get -o Acquire::Retries=3 install -y -- "${packages[@]}"
+          fi
+
+      - name: Check out plugin repository at triggering commit
+        if: ${{ steps.repo.outputs.available == 'true' }}
+        uses: actions/checkout@v5
+        with:
+          path: plugin-source
+          submodules: recursive
+
+      - name: Build deb package
+        if: ${{ steps.repo.outputs.available == 'true' }}
+        run: |
+          set -euo pipefail
+          cmake -S plugin-source -B build-deb -DDEB=1
+          cmake --build build-deb --target package --parallel ${{ inputs.parallel }}
+          mkdir -p dist
+          mapfile -t packages < <(find build-deb -maxdepth 1 -type f -name '*.deb')
+          (( ${#packages[@]} )) || { echo '::error::No deb package produced'; exit 1; }
+          # Release assets from every job land in one directory: give debs
+          # whose name has no distribution marker one, as MariaDB names its
+          # own (name_version_arch.deb becomes name_version+ubu2204_arch.deb).
+          for package in "${packages[@]}"; do
+            name=$(basename -- "$package")
+            if [[ "$name" != *"$MARKER"* ]]; then
+              name=$(sed -E "s/_([^_]+)\.deb\$/+${MARKER}_\1.deb/" <<< "$name")
+            fi
+            cp -- "$package" "dist/$name"
+          done
+          cd dist
+          for package in *.deb; do
+            sha256sum -- "$package" > "$package.sha256"
+            dpkg-deb --info -- "$package"
+          done
+
+      - name: Upload package
+        if: ${{ steps.repo.outputs.available == 'true' }}
+        uses: actions/upload-artifact@v7
+        with:
+          name: mariadb-plugin-${{ matrix.mariadb_version }}-${{ matrix.codename }}
           path: dist/*
           if-no-files-found: error
           retention-days: ${{ inputs.artifact_retention_days }}
@@ -491,16 +694,18 @@ jobs:
 
   release:
     name: Publish GitHub Release
-    # deb/tgz and rpm jobs are each optional (package_formats); publish when
+    # deb/tgz, deb and rpm jobs are each optional; publish when
     # at least one produced packages and none failed, or, with
     # allow_partial_release, with whatever packages were produced.
     if: >-
       ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v')
           && (inputs.allow_partial_release
-              || ((needs.build.result == 'success' || needs.rpm.result == 'success')
+              || ((needs.build.result == 'success' || needs.deb.result == 'success'
+                   || needs.rpm.result == 'success')
                   && !contains(needs.*.result, 'failure'))) }}
     needs:
       - build
+      - deb
       - rpm
     runs-on: ubuntu-24.04
     permissions:

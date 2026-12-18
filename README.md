@@ -123,8 +123,8 @@ versions use `sdk_image:version`. The image's recorded release must match the ma
 ## Foundry-style builds
 
 For out-of-tree builds packaged by the plugin's own CMake/CPack (deb, rpm, tgz),
-call `build-plugin-new.yml` instead. It installs `libmariadb-dev` (Ubuntu 24.04)
-or `MariaDB-devel` (AlmaLinux, Fedora) from MariaDB repositories, runs
+call `build-plugin-new.yml` instead. It installs `libmariadb-dev` (Ubuntu,
+Debian) or `MariaDB-devel` (AlmaLinux, Fedora) from MariaDB repositories, runs
 `cmake --build … --target package`, and needs no prepared SDK image. See
 [examples/foundry.yml](examples/foundry.yml):
 
@@ -137,7 +137,8 @@ jobs:
         77519
         77521
         13.0.2
-      package_formats: tgz rpm
+      package_formats: tgz deb rpm
+      deb_distributions: jammy noble resolute stonking bookworm trixie sid
       almalinux_version: "9 10"
       fedora_versions: 43 44 45
       allow_partial_release: true
@@ -159,6 +160,17 @@ pair without a repository is skipped with a warning instead of failing. RPM
 names get the distribution's dist tag (`.el9`, `.fc43`…) when the plugin's
 CPack does not add one, so packages of different distributions do not
 overwrite each other in the release.
+
+With `deb` in `package_formats`, a deb is built for every MariaDB version on
+each release in `deb_distributions`: Ubuntu `jammy`, `noble`, `resolute`,
+`stonking` and Debian `bookworm`, `trixie`, `sid` (default `noble`). `noble`
+builds on the runner, with the tarball and the mtr tests (`test_suites` needs
+`noble`); the others build in `ubuntu:<codename>`/`debian:<codename>`
+containers. As for RPMs, a pair MariaDB does not publish (for example 10.6 on
+noble, 11.4 on trixie) is skipped with a warning. Deb names get MariaDB's
+distribution marker (`ubu2204`, `deb13`, `debsid`…) when the plugin's CPack
+does not add one; the noble deb gets `ubu2404` only when other releases are
+built too.
 
 Other inputs: `test_suites` (mtr suites to run), `extra_packages_deb`,
 `extra_packages_rpm`, `parallel`, and `artifact_retention_days`.
